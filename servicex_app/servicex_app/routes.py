@@ -86,7 +86,12 @@ def add_routes(
 
     from servicex_app.web.home import home
     from servicex_app.web.about import about
-    from servicex_app.web.monitor import monitor
+    from servicex_app.web.monitor import (
+        monitor,
+        monitor_overview,
+        monitor_transform,
+        monitor_transforms,
+    )
     from servicex_app.web.logs import logs
     from servicex_app.web.sign_in import sign_in
     from servicex_app.web.sign_out import sign_out
@@ -124,6 +129,13 @@ def add_routes(
     app.add_url_rule("/", "home", home)
     app.add_url_rule("/about", "about", about)
     app.add_url_rule("/monitor", "monitor", monitor)
+    app.add_url_rule("/monitor/overview", "monitor-overview", monitor_overview)
+    app.add_url_rule("/monitor/transforms", "monitor-transforms", monitor_transforms)
+    app.add_url_rule(
+        "/monitor/transform/<string:request_id>",
+        "monitor-transform",
+        monitor_transform,
+    )
     app.add_url_rule("/logs", "logs", logs)
     app.add_url_rule("/global-dashboard", "global-dashboard", global_dashboard)
     app.add_url_rule("/sign-in", "sign_in", sign_in)

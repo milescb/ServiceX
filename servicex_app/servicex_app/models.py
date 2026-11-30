@@ -691,6 +691,13 @@ class LogMessage(db.Model):
             dataset_id,
             postgresql_where=dataset_id.isnot(None),
         ),
+        # Per-file transformer progress lines, read by the Monitor page
+        db.Index(
+            "ix_log_messages_file_progress",
+            request_id,
+            timestamp,
+            postgresql_where=db.text("(extra ->> 'file_id') IS NOT NULL"),
+        ),
     )
 
     @classmethod
