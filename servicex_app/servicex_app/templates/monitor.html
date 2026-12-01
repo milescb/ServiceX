@@ -105,7 +105,7 @@
       <table class="table table-sm table-hover mb-2">
         <thead class="thead-light">
           <tr>
-            <th>File</th><th>Stage</th><th class="num">In stage</th><th>Worker pod</th>
+            <th>File</th><th>Stage</th><th class="num">In stage</th><th>CPU · network</th><th>Worker pod</th>
             <th class="num">Attempt</th><th>XCache</th><th class="num">Events</th><th class="num">Time (s)</th>
           </tr>
         </thead>
@@ -129,12 +129,14 @@
 <script>
 (function () {
   const STAGE_COLORS = {
-    queued: '#adb5bd', received: '#74c0fc', transforming: '#1c7ed6', replica_failed: '#f59f00',
+    queued: '#adb5bd', received: '#74c0fc', transforming: '#1c7ed6', compiling: '#15aabf',
+    setting_up: '#4dabf7', opening: '#228be6', processing: '#1864ab', replica_failed: '#f59f00',
     transformed: '#7048e8', uploading: '#12b886', uploaded: '#0ca678', failed: '#e03131', complete: '#2f9e44'
   };
   const STEP_COLORS = { transform: '#1c7ed6', post: '#7048e8', upload: '#12b886', report: '#adb5bd' };
-  const DISPLAY_STAGES = ['queued', 'received', 'transforming', 'replica_failed', 'transformed',
-                          'uploading', 'uploaded', 'failed', 'complete'];
+  const IN_FLIGHT = ['received', 'transforming', 'compiling', 'setting_up', 'opening', 'processing',
+                     'replica_failed', 'transformed', 'uploading', 'uploaded'];
+  const DISPLAY_STAGES = ['queued', ...IN_FLIGHT, 'failed', 'complete'];
 
   const $ = (id) => document.getElementById(id);
   const state = { scope: $('scope').value, window: +$('window').value, stage: null, page: 1, timer: null, active: true };
@@ -163,6 +165,36 @@
     return Math.floor(s / 3600) + 'h ' + Math.round((s % 3600) / 60) + 'm';
   }
   function sinceSec(iso) { return iso ? (Date.now() - Date.parse(iso)) / 1000 : null; }
+  function progressText(p) {
+    if (!p) return '';
+    const parts = [p.total ? `${(100 * p.events / p.total).toFixed(0)}% of ${fmtNum(p.total)}` : `${fmtNum(p.events)} events`];
+    if (p.events_per_second != null) {
+      parts.push(`${fmtNum(p.events_per_second)} ev/s`, `${p.mb_per_second.toFixed(1)} MB/s`);
+    } else {
+      parts.push(`${p.mb_read.toFixed(0)} MB read`);
+    }
+    return parts.join(' · ');
+  }
+  const RUNNING = ['transforming', 'compiling', 'setting_up', 'opening', 'processing'];
+  const RESOURCE_STATES = {
+    cpu: ['CPU-bound', 'badge-secondary'],
+    io: ['I/O-bound', 'badge-info'],
+    stalled: ['Stalled', 'badge-danger'],
+  };
+  function resourcesCell(r) {
+    if (!r) return '';
+    const parts = [r.cpu_percent == null ? null : `${r.cpu_percent.toFixed(0)}% CPU`,
+                   `${r.mb_per_second.toFixed(r.mb_per_second < 1 ? 2 : 1)} MB/s`].filter(Boolean);
+    const [label, cls] = RESOURCE_STATES[r.state] || [];
+    const span = r.elapsed > r.window ? `over the last ${fmtDur(r.window)}` : `average over ${fmtDur(r.window)}`;
+    return (label ? `<span class="badge ${cls}">${label}</span> ` : '') +
+      `<span class="small" title="${esc(span)}">${esc(parts.join(' · '))}</span>`;
+  }
+  function progressAge(f) {
+    if (!RUNNING.includes(f.stage) || !f.attempt_started) return '';
+    if (!f.progress) return `no progress yet · running ${fmtDur(sinceSec(f.attempt_started))}`;
+    return `last progress ${fmtDur(sinceSec(f.progress.time))} ago`;
+  }
   function timeLabel(iso, bucketSeconds) {
     const d = new Date(iso);
     const opts = bucketSeconds >= 3600 * 6 ? { month: 'short', day: 'numeric', hour: '2-digit' }
@@ -224,8 +256,7 @@
 
   function renderOverview(d) {
     const t = d.throughput.totals, h = d.throughput;
-    const inFlight = d.active.reduce((a, r) => a + ['received','transforming','replica_failed','transformed','uploading','uploaded']
-                                                  .reduce((b, s) => b + (r.stage_counts[s] || 0), 0), 0);
+    const inFlight = d.active.reduce((a, r) => a + IN_FLIGHT.reduce((b, s) => b + (r.stage_counts[s] || 0), 0), 0);
     const queued = d.active.reduce((a, r) => a + (r.stage_counts.queued || 0), 0);
     $('request-header').style.display = 'none';
     $('stats').innerHTML =
@@ -256,7 +287,7 @@
 
   function renderTransform(d) {
     const r = d.request, c = d.stage_counts, t = d.throughput.totals;
-    const inFlight = ['received','transforming','replica_failed','transformed','uploading','uploaded'].reduce((a, s) => a + (c[s] || 0), 0);
+    const inFlight = IN_FLIGHT.reduce((a, s) => a + (c[s] || 0), 0);
     const elapsed = ((r.finish_time ? Date.parse(r.finish_time) : Date.now()) - Date.parse(r.submit_time)) / 1000;
     $('request-header').style.display = '';
     $('request-header').innerHTML = `<strong>${esc(r.title || 'Untitled')}</strong>
@@ -289,15 +320,18 @@
       const inStage = ['complete', 'failed', 'queued'].includes(f.stage) ? null : sinceSec(f.stage_time);
       return `<tr>
         <td class="path" title="${esc(f.path)}">${esc(f.path)}</td>
-        <td><span class="badge" style="background:${STAGE_COLORS[f.stage] || '#adb5bd'};color:#fff">${esc(f.stage_label)}</span></td>
+        <td><span class="badge" style="background:${STAGE_COLORS[f.stage] || '#adb5bd'};color:#fff">${esc(f.stage_label)}</span>
+          ${f.progress ? `<div class="small muted" title="as of ${esc(new Date(f.progress.time).toLocaleTimeString())}">${esc(progressText(f.progress))}</div>` : ''}
+          ${progressAge(f) ? `<div class="small muted">${esc(progressAge(f))}</div>` : ''}</td>
         <td class="num">${inStage == null ? '' : fmtDur(inStage)}</td>
+        <td>${resourcesCell(f.resources)}</td>
         <td class="small">${esc(f.pod ? f.pod.replace(/^transformer-[0-9a-f-]{36}-/, '…') : '')}</td>
         <td class="num">${f.attempt ? f.attempt + ' / ' + f.replicas : ''}</td>
         <td>${f.pod ? (f.via_xcache ? 'yes' : 'no') : ''}</td>
         <td class="num">${f.total_events == null ? '' : fmtNum(f.total_events)}</td>
         <td class="num">${f.transform_time == null ? '' : f.transform_time}</td>
       </tr>`;
-    }).join('') || '<tr><td colspan="8" class="muted">No files in this stage.</td></tr>';
+    }).join('') || '<tr><td colspan="9" class="muted">No files in this stage.</td></tr>';
     const first = (fp.page - 1) * fp.per_page;
     $('files-count').textContent = fp.total ? `${first + 1}–${first + fp.files.length} of ${fp.total}` : '';
     $('prev').disabled = fp.page <= 1;

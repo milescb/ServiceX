@@ -28,6 +28,36 @@ else
 
 fi
 
+# CPU time of this container in microseconds (cgroup v2, then v1), if known
+cpu_usec() {
+    local key value
+    if [ -r /sys/fs/cgroup/cpu.stat ]; then
+        while read -r key value; do
+            [ "$key" = usage_usec ] && echo "$value" && return
+        done < /sys/fs/cgroup/cpu.stat
+    elif [ -r /sys/fs/cgroup/cpuacct/cpuacct.usage ]; then
+        echo $(( $(cat /sys/fs/cgroup/cpuacct/cpuacct.usage) / 1000 ))
+    fi
+}
+
+# Bytes received by the pod on every interface but loopback
+rx_bytes() {
+    local iface rx rest total=0
+    while read -r iface rx rest; do
+        [ "$iface" = lo ] || total=$((total + rx))
+    done < <(tail -n +3 /proc/net/dev | tr ':' ' ')
+    echo "$total"
+}
+
+# Read by the ServiceX Monitor: totals since the transform started
+resources_line() {
+    local cpu line
+    line="ServiceX resources: elapsed_ms=$(( ($(date +%s%N) - start_ns) / 1000000 ))"
+    cpu=$(cpu_usec)
+    [ -n "$cpu" ] && [ -n "$start_cpu" ] && line="$line cpu_ms=$(( (cpu - start_cpu) / 1000 ))"
+    printf '%s rx_bytes=%d\n' "$line" $(( $(rx_bytes) - start_rx ))
+}
+
 sleep 1
 echo "connecting..."
 
@@ -51,6 +81,7 @@ while [[ $nc_PID ]] ; do
     download_path=$(echo $line | jq -r '.downloadPath')
     output_file=$(echo $line | jq -r '.safeOutputFileName')
     output_format=$(echo $line | jq -r '."result-format"')
+    file_id=$(echo $line | jq -r '."file-id"')
 
     echo "Attempting $download_path -> $output_file with $output_format format"
     # abc.log is truncated per input file - the sidecar parses it for transform
@@ -72,13 +103,28 @@ while [[ $nc_PID ]] ; do
     # The header is written before the run, so tee has to append (-a) to keep
     # it - which means it also appends to abc.log, so abc.log is truncated here
     # explicitly instead.
-    chunk="$path/science.$(date +%s%N).log"
+    #
+    # The chunk name carries the file id, which the Vector config attaches to
+    # every line so they are matched to the file that wrote them.
+    chunk="$path/science.$file_id.$(date +%s%N).log"
     chunk_header="servicex-chunk $(basename "$chunk")"
     printf '%s\n' "$chunk_header" > "$chunk"
     : > "$path/abc.log"
+    # Resource samples go to a chunk of their own so they never interleave
+    # with a partial line of the transform's output.
+    resources="$path/science.$file_id.$(date +%s%N).log"
+    printf '%s\n' "servicex-chunk $(basename "$resources")" > "$resources"
+    start_ns=$(date +%s%N)
+    start_cpu=$(cpu_usec)
+    start_rx=$(rx_bytes)
+    while sleep 5; do resources_line; done >> "$resources" &
+    sampler=$!
     $lang "$cmd" "$download_path" "$output_file" "$output_format" 2>&1 \
         | tee -a "$path/abc.log" "$chunk"
     status=${PIPESTATUS[0]}
+    kill "$sampler"
+    wait "$sampler" 2>/dev/null
+    resources_line >> "$resources"
     # A chunk holding only its header came from a silent run. Delete it here
     # so the shared volume doesn't fill with header-only files. Vector may have
     # already found it; it then just sees the file vanish.

@@ -39,6 +39,21 @@ def _log(request_id, file_id, message, at, **extra):
     )
 
 
+def _science(request_id, file_id, message, at):
+    return LogMessage(
+        id=str(uuid.uuid4()),
+        timestamp=T0 + timedelta(seconds=at),
+        level="INFO",
+        level_no=20,
+        logger="science",
+        instance="servicex",
+        component="science",
+        message=message,
+        request_id=request_id,
+        extra={"file_id": file_id, "place": {"pod": POD_B}},
+    )
+
+
 def _sidecar_run(request_id, file_id, pod, until, start=0.0, replicas=None):
     """The log lines the sidecar writes for one file, up to (and incl.) `until`."""
     replicas = replicas or [f"root://site/f{file_id}.root"]
@@ -197,6 +212,174 @@ class TestMonitoring(WebTestBase):
         assert done["total_events"] == 1000
         assert done["pod"] == POD_A
 
+    def _start_file_3(self, client, data, science_lines):
+        "`science_lines` are (file index, message, time)"
+        f3 = data["files"][3]
+        with client.application.app_context():
+            db.session.add_all(
+                _sidecar_run("req-1", f3, POD_B, "trying to transform file", start=20)
+                + [
+                    _science("req-1", data["files"][i], m, at)
+                    for i, m, at in science_lines
+                ]
+            )
+            db.session.commit()
+            req = TransformRequest.lookup("req-1")
+            return monitoring.file_list(req, stage=None, page=1)["files"]
+
+    def test_running_file_stage_from_science_output(self, client, data):
+        files = self._start_file_3(
+            client,
+            data,
+            [
+                (1, "Package.EventLoop        INFO    Processing events 0-10", 10),
+                (3, "Compile", 22),
+                (3, "-- Configuring done (2.2s)", 23),
+                (3, "Transform a file root://site/f3.root -> /out/f3", 30),
+                (3, "Package.EventLoop        INFO    Opening file root://x", 31),
+                (3, "ToolSvc.TauGNN_v0        INFO    Loading network", 32),
+                # another file's output, read after file 3 started
+                (1, "Package.EventLoop        INFO    Processing events 0-10", 33),
+            ],
+        )
+        running = next(f for f in files if f["file_id"] == data["files"][3])
+        assert running["stage"] == "opening"
+        assert running["stage_label"] == "Opening input"
+        assert running["stage_time"] == (T0 + timedelta(seconds=31)).isoformat()
+
+    def test_running_file_progress(self, client, data):
+        files = self._start_file_3(
+            client,
+            data,
+            [
+                (1, "ServiceX progress: 900/900 events, 9.0 MB read", 10),
+                (3, "Compile", 22),
+                (3, "ServiceX progress: 1/1000 events, 0.5 MB read", 40),
+                (3, "ServiceX progress: 501/1000 events, 50.5 MB read", 50),
+                # file 1's last line, read after file 3's
+                (1, "ServiceX progress: 1000/1000 events, 10.0 MB read", 51),
+            ],
+        )
+        running = next(f for f in files if f["file_id"] == data["files"][3])
+        assert running["stage"] == "processing"
+        assert running["progress"] == {
+            "time": (T0 + timedelta(seconds=50)).isoformat(),
+            "events": 501,
+            "total": 1000,
+            "mb_read": 50.5,
+            "events_per_second": pytest.approx(50.0),
+            "mb_per_second": pytest.approx(5.0),
+        }
+        done = next(f for f in files if f["file_id"] == data["files"][0])
+        assert done["progress"] is None
+
+    def test_running_file_first_progress_line(self, client, data):
+        "One progress line (uproot: no other markers) gives no rates yet"
+        files = self._start_file_3(
+            client,
+            data,
+            [
+                (1, "ServiceX progress: 900/900 events, 9.0 MB read", 22),
+                (3, "ServiceX progress: 100/1000 events, 2.0 MB read", 25),
+            ],
+        )
+        running = next(f for f in files if f["file_id"] == data["files"][3])
+        assert running["stage"] == "processing"
+        assert running["progress"]["events"] == 100
+        assert running["progress"]["events_per_second"] is None
+
+    def test_running_file_without_science_markers(self, client, data):
+        files = self._start_file_3(
+            client,
+            data,
+            [(1, "Package.EventLoop        INFO    Processing events 0-10", 22)],
+        )
+        running = next(f for f in files if f["file_id"] == data["files"][3])
+        assert running["stage"] == "transforming"
+        assert running["stage_time"] == (T0 + timedelta(seconds=21)).isoformat()
+
+    def test_file_resources(self, client, data):
+        files = self._start_file_3(
+            client,
+            data,
+            [
+                (
+                    0,
+                    "ServiceX resources: elapsed_ms=10000 cpu_ms=9000 rx_bytes=20000000",
+                    12,
+                ),
+                (
+                    3,
+                    "ServiceX resources: elapsed_ms=30000 cpu_ms=20000 rx_bytes=9000000",
+                    51,
+                ),
+                (
+                    3,
+                    "ServiceX resources: elapsed_ms=60000 cpu_ms=20500 rx_bytes=9500000",
+                    81,
+                ),
+                (
+                    3,
+                    "ServiceX resources: elapsed_ms=90000 cpu_ms=21000 rx_bytes=19000000",
+                    111,
+                ),
+            ],
+        )
+        running = next(f for f in files if f["file_id"] == data["files"][3])
+        assert running["attempt_started"] == (T0 + timedelta(seconds=21)).isoformat()
+        assert running["resources"] == {
+            "elapsed": 90.0,
+            "window": 60.0,
+            "cpu_percent": pytest.approx(100 / 60),
+            "mb_per_second": pytest.approx(1 / 6),
+            "state": "io",
+        }
+        done = next(f for f in files if f["file_id"] == data["files"][0])
+        assert done["resources"]["cpu_percent"] == pytest.approx(90)
+        assert done["resources"]["mb_per_second"] == pytest.approx(2)
+        assert done["resources"]["state"] == "cpu"
+
+    def test_stalled_file(self, client, data):
+        files = self._start_file_3(
+            client,
+            data,
+            [
+                (
+                    3,
+                    "ServiceX resources: elapsed_ms=5000 cpu_ms=3000 rx_bytes=500000",
+                    26,
+                ),
+                (
+                    3,
+                    "ServiceX resources: elapsed_ms=65000 cpu_ms=4000 rx_bytes=600000",
+                    86,
+                ),
+            ],
+        )
+        running = next(f for f in files if f["file_id"] == data["files"][3])
+        assert running["resources"]["state"] == "stalled"
+        assert running["progress"] is None
+
+    def test_idle_file_not_stalled_within_window(self, client, data):
+        files = self._start_file_3(
+            client,
+            data,
+            [(3, "ServiceX resources: elapsed_ms=20000 cpu_ms=0 rx_bytes=0", 41)],
+        )
+        running = next(f for f in files if f["file_id"] == data["files"][3])
+        assert running["resources"]["state"] == "io"
+
+    def test_file_resources_without_cpu(self, client, data):
+        files = self._start_file_3(
+            client,
+            data,
+            [(3, "ServiceX resources: elapsed_ms=20000 rx_bytes=4000000", 41)],
+        )
+        running = next(f for f in files if f["file_id"] == data["files"][3])
+        assert running["resources"]["cpu_percent"] is None
+        assert running["resources"]["mb_per_second"] == pytest.approx(0.2)
+        assert running["resources"]["state"] is None
+
     def test_file_list_stage_filter(self, client, data):
         with client.application.app_context():
             req = TransformRequest.lookup("req-1")
@@ -311,3 +494,15 @@ def test_sidecar_still_logs_the_messages_monitor_reads():
     watch = source.parents[2] / "scripts/watch.sh"
     assert '"success."' in watch.read_text()
     assert '"failure."' in watch.read_text()
+
+
+def test_uproot_raw_transformer_prints_progress_line():
+    """monitoring.PROGRESS_PREFIX must match the uproot-raw transformer's output."""
+    source = (
+        Path(__file__).resolve().parents[2]
+        / "code_generator_raw_uproot/servicex/raw_uproot_code_generator"
+        / "request_translator.py"
+    )
+    if not source.exists():
+        pytest.skip("code_generator_raw_uproot source not available")
+    assert f'f"{monitoring.PROGRESS_PREFIX}{{{{' in source.read_text()

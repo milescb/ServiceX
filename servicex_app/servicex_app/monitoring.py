@@ -31,12 +31,24 @@ transformer sidecar's log lines in log_messages (requires Vector transformer
 logging); completed/failed counts come from TransformationResult.
 """
 
+import re
 from datetime import datetime, timedelta, timezone
 from math import ceil
 from typing import Iterable, Optional
 
 from flask import current_app, session
-from sqlalchemy import Float, Integer, and_, case, cast, func, literal, select, text
+from sqlalchemy import (
+    Float,
+    Integer,
+    and_,
+    case,
+    cast,
+    func,
+    literal,
+    or_,
+    select,
+    text,
+)
 
 from servicex_app.models import (
     DatasetFile,
@@ -60,10 +72,40 @@ SIDECAR_MESSAGES = {
 }
 SIDECAR_COMPONENT = "transformer_sidecar"
 
+# Science container output (LIKE patterns) that splits up the "transforming" stage.
+# The progress line comes from the xAOD and uproot-raw transformers, the rest from the
+# xAOD transformer only; science images printing none of these stay "transforming".
+PROGRESS_PREFIX = "ServiceX progress: "
+SCIENCE_PHASES = {
+    "Compile": "compiling",
+    "Transform a file %": "setting_up",
+    "% Opening file %": "opening",
+    "% Processing events %": "processing",
+    PROGRESS_PREFIX + "%": "processing",
+}
+SCIENCE_COMPONENT = "science"
+_PROGRESS = re.compile(
+    re.escape(PROGRESS_PREFIX) + r"(\d+)/(\d+) events, ([\d.]+) MB read"
+)
+RESOURCES_PREFIX = "ServiceX resources: "
+_RESOURCES = re.compile(
+    re.escape(RESOURCES_PREFIX) + r"elapsed_ms=(\d+)(?: cpu_ms=(\d+))? rx_bytes=(\d+)"
+)
+# watch.sh samples every 5s; rates for a running file are over the last minute.
+RESOURCE_WINDOW = 60
+STALL_CPU_PERCENT = 10
+STALL_BYTES_PER_SECOND = 50e3
+CPU_BOUND_PERCENT = 70
+RUNNING_STAGES = ("transforming", "compiling", "setting_up", "opening", "processing")
+
 STAGES = {
     "queued": "Queued",
     "received": "Picked up",
     "transforming": "Reading & transforming",
+    "compiling": "Compiling",
+    "setting_up": "Setting up",
+    "opening": "Opening input",
+    "processing": "Processing events",
     "replica_failed": "Retrying replica",
     "transformed": "Post-processing",
     "uploading": "Uploading",
@@ -75,6 +117,10 @@ STAGES = {
 IN_FLIGHT_STAGES = (
     "received",
     "transforming",
+    "compiling",
+    "setting_up",
+    "opening",
+    "processing",
     "replica_failed",
     "transformed",
     "uploading",
@@ -210,6 +256,7 @@ def _latest_attempt(request_id: str):
         select(
             file_id.label("file_id"),
             LogMessage.extra["input_path"].as_string().label("input_path"),
+            LogMessage.timestamp.label("attempt_started"),
             func.row_number()
             .over(partition_by=file_id, order_by=LogMessage.timestamp.desc())
             .label("rn"),
@@ -238,23 +285,65 @@ def _file_pods(request_id: str):
     )
 
 
+def _latest_science_phase(request_id: str, since):
+    """Each file's latest SCIENCE_PHASES line at or after `since`."""
+    file_id = cast(_file_id_col(), Integer)
+    matches = [LogMessage.message.like(p) for p in SCIENCE_PHASES]
+    ranked = (
+        select(
+            file_id.label("file_id"),
+            case(
+                *[(m, literal(s)) for m, s in zip(matches, SCIENCE_PHASES.values())],
+                else_=literal(None),
+            ).label("phase"),
+            LogMessage.timestamp.label("phase_time"),
+            func.row_number()
+            .over(partition_by=file_id, order_by=LogMessage.timestamp.desc())
+            .label("rn"),
+        )
+        .where(
+            LogMessage.request_id == request_id,
+            _has_file_id(),
+            LogMessage.component == SCIENCE_COMPONENT,
+            LogMessage.timestamp >= since,
+            or_(*matches),
+        )
+        .subquery()
+    )
+    return select(ranked).where(ranked.c.rn == 1).subquery()
+
+
 def _file_stage_rows(req: TransformRequest):
     latest = _latest_file_stage(req.request_id)
     pods = _file_pods(req.request_id)
     attempt = _latest_attempt(req.request_id)
+    oldest_running = (
+        select(func.min(latest.c.stage_time))
+        .where(latest.c.stage == "transforming")
+        .scalar_subquery()
+    )
+    science = _latest_science_phase(req.request_id, oldest_running)
+    running = and_(
+        latest.c.stage == "transforming",
+        science.c.phase_time >= latest.c.stage_time,
+    )
     stage = case(
         (TransformationResult.transform_status == "success", literal("complete")),
         (TransformationResult.transform_status.isnot(None), literal("failed")),
+        (running, science.c.phase),
         (latest.c.stage.isnot(None), latest.c.stage),
         else_=literal("queued"),
     )
+    stage_time = case((running, science.c.phase_time), else_=latest.c.stage_time)
     return (
         select(
             DatasetFile.id.label("file_id"),
             DatasetFile.paths.label("paths"),
             stage.label("stage"),
-            latest.c.stage_time,
+            stage_time.label("stage_time"),
+            latest.c.stage_time.label("attempt_time"),
             attempt.c.input_path,
+            attempt.c.attempt_started,
             pods.c.pod,
             pods.c.attempts,
             TransformationResult.transform_time,
@@ -271,6 +360,7 @@ def _file_stage_rows(req: TransformRequest):
         )
         .outerjoin(latest, latest.c.file_id == DatasetFile.id)
         .outerjoin(pods, pods.c.file_id == DatasetFile.id)
+        .outerjoin(science, science.c.file_id == DatasetFile.id)
         .outerjoin(attempt, attempt.c.file_id == DatasetFile.id)
         .where(DatasetFile.dataset_id == req.did_id)
         .subquery()
@@ -308,11 +398,17 @@ def file_list(
     ).scalar_one()
     page = max(page, 1)
     files = []
-    for r in db.session.execute(
+    page_rows = db.session.execute(
         query.order_by(order, rows.c.stage_time.desc(), rows.c.file_id)
         .limit(per_page)
         .offset((page - 1) * per_page)
-    ).mappings():
+    ).mappings()
+    page_rows = list(page_rows)
+    samples = _science_samples(
+        req.request_id,
+        {r["file_id"]: r["attempt_started"] for r in page_rows if r["attempt_started"]},
+    )
+    for r in page_rows:
         paths = (r["paths"] or "").split(",")
         current = r["input_path"] or paths[0]
         files.append(
@@ -326,12 +422,131 @@ def file_list(
                 "stage": r["stage"],
                 "stage_label": STAGES.get(r["stage"], r["stage"]),
                 "stage_time": _iso(r["stage_time"]),
+                "attempt_started": _iso(r["attempt_started"]),
+                "progress": (
+                    _progress(samples[r["file_id"]]["progress"])
+                    if r["stage"] in RUNNING_STAGES and r["file_id"] in samples
+                    else None
+                ),
+                "resources": (
+                    _resources(
+                        samples[r["file_id"]]["resources"],
+                        r["stage"] in RUNNING_STAGES,
+                    )
+                    if r["file_id"] in samples
+                    else None
+                ),
                 "transform_time": r["transform_time"],
                 "total_events": r["total_events"],
                 "total_bytes": r["total_bytes"],
             }
         )
     return {"files": files, "page": page, "per_page": per_page, "total": total}
+
+
+def _science_samples(request_id: str, started: dict) -> dict:
+    """{file_id: {"progress": [...], "resources": [...]}}, the latest progress and
+    resource lines of each file's current attempt, oldest first; `started` maps
+    file_id -> time that attempt started."""
+    if not started:
+        return {}
+    file_id = cast(_file_id_col(), Integer)
+    progress = LogMessage.message.like(PROGRESS_PREFIX + "%")
+    ranked = (
+        select(
+            file_id.label("file_id"),
+            LogMessage.message,
+            LogMessage.timestamp,
+            func.row_number()
+            .over(
+                partition_by=(file_id, progress),
+                order_by=LogMessage.timestamp.desc(),
+            )
+            .label("rn"),
+        )
+        .where(
+            LogMessage.request_id == request_id,
+            _has_file_id(),
+            LogMessage.component == SCIENCE_COMPONENT,
+            LogMessage.timestamp >= min(started.values()),
+            or_(progress, LogMessage.message.like(RESOURCES_PREFIX + "%")),
+            file_id.in_(sorted(started)),
+        )
+        .subquery()
+    )
+    out = {}
+    for r in db.session.execute(select(ranked).where(ranked.c.rn <= 15)).mappings():
+        if _utc(r["timestamp"]) < _utc(started[r["file_id"]]):
+            continue
+        lines = out.setdefault(r["file_id"], {"progress": [], "resources": []})
+        if match := _PROGRESS.match(r["message"]):
+            lines["progress"].append(
+                (_utc(r["timestamp"]), *map(float, match.groups()))
+            )
+        elif match := _RESOURCES.match(r["message"]):
+            elapsed, cpu, rx = match.groups()
+            lines["resources"].append(
+                (int(elapsed) / 1000, None if cpu is None else int(cpu) / 1000, int(rx))
+            )
+    for lines in out.values():
+        lines["progress"] = sorted(lines["progress"])[-2:]
+        lines["resources"].sort()
+    return out
+
+
+def _progress(points: list) -> Optional[dict]:
+    if not points:
+        return None
+    at, events, total, mb_read = points[-1]
+    progress = {
+        "time": _iso(at),
+        "events": int(events),
+        "total": int(total),
+        "mb_read": mb_read,
+        "events_per_second": None,
+        "mb_per_second": None,
+    }
+    dt = _seconds(at, points[0][0])
+    if len(points) == 2 and dt and events >= points[0][1]:
+        progress["events_per_second"] = (events - points[0][1]) / dt
+        progress["mb_per_second"] = (mb_read - points[0][3]) / dt
+    return progress
+
+
+def _resources(points: list, running: bool) -> Optional[dict]:
+    """CPU and network use from watch.sh's samples (elapsed s, CPU s, bytes received,
+    each since the transform started): over the last RESOURCE_WINDOW while running,
+    over the whole run once it is done."""
+    if not points:
+        return None
+    elapsed, cpu, rx = points[-1]
+    base = (0.0, 0.0, 0)
+    if running:
+        older = [p for p in points if p[0] <= elapsed - RESOURCE_WINDOW]
+        base = older[-1] if older else base
+    window = elapsed - base[0]
+    if window <= 0:
+        return None
+    cpu_percent = None if cpu is None else 100 * (cpu - base[1]) / window
+    bytes_per_second = (rx - base[2]) / window
+    if cpu_percent is None:
+        state = None
+    elif (
+        running
+        and window >= RESOURCE_WINDOW
+        and cpu_percent < STALL_CPU_PERCENT
+        and bytes_per_second < STALL_BYTES_PER_SECOND
+    ):
+        state = "stalled"
+    else:
+        state = "cpu" if cpu_percent >= CPU_BOUND_PERCENT else "io"
+    return {
+        "elapsed": elapsed,
+        "window": window,
+        "cpu_percent": cpu_percent,
+        "mb_per_second": bytes_per_second / 1e6,
+        "state": state,
+    }
 
 
 def _file_steps(request_ids: list, since: Optional[datetime] = None) -> list:
